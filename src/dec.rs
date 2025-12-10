@@ -1,3 +1,5 @@
+use crate::DecoderState::{Grab, GrabChain};
+
 /// The [`DecoderState`] is used to track the current state of a
 /// streaming decoder. This struct does not contain the output buffer
 /// (or a reference to one), and can be used when streaming the decoded
@@ -30,7 +32,8 @@ pub enum DecodeResult {
     NoData,
 
     /// Received start of a new frame.
-    DataStart,
+    /// The specified number of non-zero bytes can be skipped.
+    DataStart(u8),
 
     /// We have received a complete and well-encoded COBS message. The
     /// contents of the associated output buffer may now be used
@@ -39,7 +42,8 @@ pub enum DecodeResult {
     /// The following byte should be appended to the current end of the decoded
     /// output buffer.
     /// More data is needed to complete the message.
-    DataContinue(u8),
+    /// The specified number of non-zero bytes can be skipped.
+    DataContinue(u8, u8),
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -77,11 +81,11 @@ impl DecoderState {
             // Currently Idle, received a byte indicating the
             // next 255 bytes have no zeroes, so we will have 254 unmodified
             // data bytes, then an overhead byte
-            (Idle, 0xFF) => (Ok(DataStart), GrabChain(0xFE)),
+            (Idle, 0xFF) => (Ok(DataStart(0xFE)), GrabChain(0xFE)),
 
             // Currently Idle, received a byte indicating there will be a
             // zero that must be modified in the next 1..=254 bytes
-            (Idle, n) => (Ok(DataStart), Grab(n - 1)),
+            (Idle, n) => (Ok(DataStart(n-1)), Grab(n-1)),
 
             // We have reached the end of a data run indicated by an overhead
             // byte, AND we have received the message terminator. This was a
@@ -91,13 +95,13 @@ impl DecoderState {
             // We have reached the end of a data run indicated by an overhead
             // byte, and the next segment of 254 bytes will have no modified
             // sentinel bytes
-            (Grab(0), 0xFF) => (Ok(DataContinue(0)), GrabChain(0xFE)),
+            (Grab(0), 0xFF) => (Ok(DataContinue(0, 0xFE)), GrabChain(0xFE)),
 
             // We have reached the end of a data run indicated by an overhead
             // byte, and we will treat this byte as a modified sentinel byte.
             // place the sentinel byte in the output, and begin processing the
             // next non-sentinel sequence
-            (Grab(0), n) => (Ok(DataContinue(0)), Grab(n - 1)),
+            (Grab(0), n) => (Ok(DataContinue(0, n-1)), Grab(n - 1)),
 
             // We were not expecting the sequence to terminate, but here we are.
             // Report an error due to early terminated message
@@ -105,7 +109,7 @@ impl DecoderState {
 
             // We have not yet reached the end of a data run, decrement the run
             // counter, and place the byte into the decoded output
-            (Grab(i), n) => (Ok(DataContinue(n)), Grab(*i - 1)),
+            (Grab(i), n) => (Ok(DataContinue(n, *i-1)), Grab(*i - 1)),
 
             // We have reached the end of a data run indicated by an overhead
             // byte, AND we have received the message terminator. This was a
@@ -126,7 +130,7 @@ impl DecoderState {
 
             // We have not yet reached the end of a data run, decrement the run
             // counter, and place the byte into the decoded output
-            (GrabChain(i), n) => (Ok(DataContinue(n)), GrabChain(*i - 1)),
+            (GrabChain(i), n) => (Ok(DataContinue(n, *i-1)), GrabChain(*i - 1)),
         };
 
         *self = state;
@@ -159,23 +163,51 @@ impl CobsDecoderInner {
     ///
     /// NOTE: Sentinel value must be included in the input to this function for the
     /// decoding to complete
-    fn feed(&mut self, dest: &mut [u8], data: u8) -> Result<Option<usize>, DecodeError> {
+    fn feed(&mut self, dest: &mut [u8], data: u8) -> Result<(Option<usize>, Option<u8>), DecodeError> {
         match self.state.feed(data) {
             Err(_) => Err(DecodeError::InvalidFrame {
                 decoded_bytes: self.dest_idx,
             }),
-            Ok(DecodeResult::NoData) => Ok(None),
-            Ok(DecodeResult::DataStart) => {
+            Ok(DecodeResult::NoData) => Ok((None, None)),
+            Ok(DecodeResult::DataStart(s)) => {
                 self.dest_idx = 0;
-                Ok(None)
+                Ok((None, Some(s)))
             }
-            Ok(DecodeResult::DataContinue(n)) => {
+            Ok(DecodeResult::DataContinue(n, s)) => {
                 add(dest, self.dest_idx, n)?;
                 self.dest_idx += 1;
-                Ok(None)
+                Ok((None, Some(s)))
             }
-            Ok(DecodeResult::DataComplete) => Ok(Some(self.dest_idx)),
+            Ok(DecodeResult::DataComplete) => Ok((Some(self.dest_idx), None)),
         }
+    }
+
+    /// Feed a byte chunk into the streaming CobsDecoder. Return values mean:
+    ///
+    /// * Ok(None) - State machine okay, more data needed
+    /// * Ok(Some(N)) - A message of N bytes was successfully decoded
+    /// * Err([DecodeError]) - Message decoding failed
+    ///
+    /// NOTE: Sentinel value must be included in the input to this function for the
+    /// decoding to complete
+    fn feed_chunk(&mut self, dest: &mut [u8], data: &[u8]) -> Result<(), DecodeError> {
+        // Blindly consume the chunk if it's non-zero
+        for (_, byte) in data[..data.len()].iter().enumerate() {
+            if *byte == 0 {
+                return Err(DecodeError::InvalidFrame {
+                    decoded_bytes: self.dest_idx,
+                });
+            }
+            add(dest, self.dest_idx, *byte)?;
+            self.dest_idx += 1;
+        }
+        if let Grab(_) = self.state {
+            self.state = Grab(0);
+        }
+        if let GrabChain(_) = self.state {
+            self.state = GrabChain(0);
+        }
+        Ok(())
     }
 
     /// Push a slice of bytes into the streaming CobsDecoder. Return values mean:
@@ -197,17 +229,46 @@ impl CobsDecoderInner {
         dest: &mut [u8],
         data: &[u8],
     ) -> Result<Option<DecodeReport>, DecodeError> {
+        // We may be asked to skip a number of non-zero bytes. Allocate a one
+        // shot buffer for them.
+        let mut buffer = [0u8; 256];
+        let mut offset = 0usize;
+        let mut gather = 0usize;
+
         for (consumed_idx, byte) in data.iter().enumerate() {
-            let opt_decoded_bytes = self.feed(dest, *byte)?;
+            // If we're in collection mode, just keep accumulating the buffer of
+            // non-zero bytes that we may skip
+            if gather > 0 {
+                if *byte == 0x00 {
+                    return Err(DecodeError::InvalidFrame { decoded_bytes: self.dest_idx + offset });
+                }
+                buffer[offset] = *byte;
+                offset += 1;
+                gather -= 1;
+                if gather == 0 {
+                    let chunk = &buffer[..offset];
+                    offset = 0;
+                    self.feed_chunk(dest, chunk)?
+                }
+                continue;
+            }
+            let (opt_decoded_bytes, opt_lookahead_bytes) =  self.feed(dest, *byte)?;
+            if let Some(lookahead_bytes_ct) = opt_lookahead_bytes {
+                gather = lookahead_bytes_ct as usize;
+                offset = 0;
+            }
             if let Some(decoded_bytes_ct) = opt_decoded_bytes {
-                // convert from index to number of bytes consumed
                 return Ok(Some(DecodeReport {
                     frame_size: decoded_bytes_ct,
                     parsed_size: consumed_idx + 1,
                 }));
             }
         }
-
+        // If some bytes were left over, we're in partial consumption mode, just
+        // feed everything byte by byte
+        if offset > 0 {
+            return Err(DecodeError::InvalidFrame { decoded_bytes: self.dest_idx + offset });
+        }
         Ok(None)
     }
 }
@@ -242,7 +303,7 @@ impl<'a> CobsDecoder<'a> {
     /// NOTE: Sentinel value must be included in the input to this function for the
     /// decoding to complete
     pub fn feed(&mut self, data: u8) -> Result<Option<usize>, DecodeError> {
-        self.inner.feed(self.dest, data)
+        self.inner.feed(self.dest, data).map(|(res, _opt)| res)
     }
 
     /// Push a slice of bytes into the streaming CobsDecoder. Return values mean:
@@ -319,7 +380,7 @@ impl<const N: usize> CobsDecoderHeapless<N> {
     /// NOTE: Sentinel value must be included in the input to this function for the
     /// decoding to complete
     pub fn feed(&mut self, data: u8) -> Result<Option<usize>, DecodeError> {
-        self.inner.feed(&mut self.dest, data)
+        self.inner.feed(&mut self.dest, data).map(|(res, _opt)| res)
     }
 
     /// Push a slice of bytes into the streaming CobsDecoder. Return values mean:
@@ -397,7 +458,7 @@ impl CobsDecoderOwned {
     /// NOTE: Sentinel value must be included in the input to this function for the
     /// decoding to complete
     pub fn feed(&mut self, data: u8) -> Result<Option<usize>, DecodeError> {
-        self.inner.feed(&mut self.dest, data)
+        self.inner.feed(&mut self.dest, data).map(|(res, _opt)| res)
     }
 
     /// Push a slice of bytes into the streaming CobsDecoder. Return values mean:
